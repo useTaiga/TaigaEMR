@@ -4,6 +4,13 @@ require_once(__DIR__ . "/../globals.php");
 use OpenEMR\Core\Header;
 
 $total = $_GET['total'] ?? null;
+
+// Stripe expects the amount in the smallest currency unit (cents). Parse the
+// displayed total into an integer number of cents instead of stripping the
+// decimal point out of the string. A total of "25" must become 2500, not 25,
+// and a grouped total such as "1,234.56" must not become a non-numeric string.
+$normalizedTotal = preg_replace('/[^0-9.\-]/', '', (string) $total) ?? '';
+$amountCents = (int) round(((float) $normalizedTotal) * 100);
 ?>
 
 <!DOCTYPE html>
@@ -16,7 +23,7 @@ $total = $_GET['total'] ?? null;
     <?php Header::setupHeader(['opener']); ?>
     <script src="https://js.stripe.com/terminal/v1/"></script>
     <script>
-        let amount = <?php echo js_escape(str_replace('.', '', $total)); ?>;
+        let amount = <?php echo js_escape($amountCents); ?>;
         // run anonymous function to get invoice data for metadata.
         const encDates = (() => {
             let i = 0, c;
@@ -45,8 +52,20 @@ $total = $_GET['total'] ?? null;
         });
 
         function unexpectedDisconnect() {
-            alert("Disconnected from reader");
-            console.log("Disconnected from reader");
+            alert(xl("Disconnected from reader"));
+            log('Reader Disconnected', xl("Disconnected from reader"));
+            document.getElementById("collect-button").classList.add("d-none");
+            setReaderStatus(xl("Disconnected from reader."));
+            showDiscoverButton();
+        }
+
+        function setReaderStatus(message) {
+            document.getElementById("reader-status").textContent = message;
+            log('Reader Status', message);
+        }
+
+        function showDiscoverButton() {
+            document.getElementById("discover-button").classList.remove("d-none");
         }
 
         function fetchConnectionToken() {
@@ -62,37 +81,64 @@ $total = $_GET['total'] ?? null;
         let customerId;
         // Handler for a "Discover readers" button
         function discoverReaderHandler() {
+            document.getElementById("discover-button").classList.add("d-none");
+            document.getElementById("reader-list").innerHTML = '';
+            setReaderStatus(xl('Searching for readers...'));
             const config = {simulated: false};
             terminal.discoverReaders(config).then(function (discoverResult) {
                 if (discoverResult.error) {
-                    alert(discoverResult.error.message);
-                    console.log('Failed to discover: ', discoverResult.error);
+                    setReaderStatus(discoverResult.error.message);
+                    log('Discover Reader Error', discoverResult.error);
+                    showDiscoverButton();
                 } else if (discoverResult.discoveredReaders.length === 0) {
-                    alert(xl('No available readers.'));
+                    setReaderStatus(xl('No available readers.'));
+                    showDiscoverButton();
                 } else {
                     discoveredReaders = discoverResult.discoveredReaders;
                     log('Terminal Discover Reader', discoveredReaders);
-                    connectReaderHandler(discoveredReaders);
+                    renderReaderChoices(discoveredReaders);
                 }
             });
         }
 
+        // Present the discovered readers so the operator can choose one. A single
+        // reader connects automatically to keep the common case a single click.
+        function renderReaderChoices(readers) {
+            const list = document.getElementById("reader-list");
+            list.innerHTML = '';
+            if (readers.length === 1) {
+                connectReaderHandler(readers[0]);
+                return;
+            }
+            setReaderStatus(xl('Select a reader to connect.'));
+            readers.forEach(function (reader) {
+                const button = document.createElement("button");
+                button.className = 'btn btn-outline-primary m-1';
+                button.textContent = reader.label || reader.id;
+                button.addEventListener('click', function () {
+                    connectReaderHandler(reader);
+                });
+                list.append(button);
+            });
+        }
+
         // Handler for a "Connect Reader" button
-        function connectReaderHandler(discoveredReaders) {
-            // Just select the first reader here.
-            if (!discoveredReaders) {
-                alert(xl("Error No selected Readers"));
+        function connectReaderHandler(selectedReader) {
+            if (!selectedReader) {
+                setReaderStatus(xl("Error No selected Readers"));
                 return false;
             }
-            const selectedReader = discoveredReaders[0];
+            document.getElementById("reader-list").innerHTML = '';
+            setReaderStatus(xl('Connecting to reader...') + ' ' + (selectedReader.label || selectedReader.id));
             terminal.connectReader(selectedReader).then(function (connectResult) {
                 if (connectResult.error) {
-                    alert(connectResult.error.message);
-                    console.log('Failed to connect: ', connectResult.error);
+                    setReaderStatus(connectResult.error.message);
+                    log('Connect to Reader Error', connectResult.error);
+                    showDiscoverButton();
                 } else {
                     document.getElementById("collect-button").classList.remove("d-none");
-                    console.log('Connected to reader: ', connectResult.reader.label);
-                    log('Connect to Reader', connectResult)
+                    setReaderStatus(xl('Connected to reader') + ': ' + connectResult.reader.label);
+                    log('Connect to Reader', connectResult);
                 }
             });
         }
@@ -123,12 +169,13 @@ $total = $_GET['total'] ?? null;
                 fetchPaymentIntentClientSecret(amount).then(function (client_secret) {
                     terminal.collectPaymentMethod(client_secret).then(function (result) {
                         if (result.error) {
+                            log('Collect Payment Method Error', result.error);
                             alert(result.error.message);
                         } else {
                             log('Collect Payment Method', result.paymentIntent);
                             terminal.processPayment(result.paymentIntent).then(function (result) {
                                 if (result.error) {
-                                    console.log(result.error);
+                                    log('Process Payment Error', result.error);
                                     alert(result.error.message);
                                 } else if (result.paymentIntent) {
                                     paymentIntentId = result.paymentIntent.id;
@@ -143,6 +190,7 @@ $total = $_GET['total'] ?? null;
                     });
                 });
             } catch (e) {
+                log('Collect Payment Error', e.message);
                 alert(e.message);
             }
         }
@@ -207,6 +255,11 @@ $total = $_GET['total'] ?? null;
             const cancelIntentButton = document.getElementById('refund-button');
             cancelIntentButton.addEventListener('click', async (event) => {
                 cancel(paymentIntentId);
+            });
+
+            const discoverButton = document.getElementById('discover-button');
+            discoverButton.addEventListener('click', async (event) => {
+                discoverReaderHandler();
             });
 
             const cancelButton = parent.document.getElementById('closeBtn');
@@ -274,6 +327,11 @@ $total = $_GET['total'] ?? null;
                 <h4><span class="m-1"><?php echo xlt("Paying Amount") ?></span><i>$</i><span><?php echo text($total); ?></span></h4>
             </div>
         </div>
+        <div class="row m-1">
+            <button id="discover-button" class="btn btn-secondary m-1 d-none"><?php echo xlt("Search for Readers")?></button>
+        </div>
+        <div class="row m-1" id="reader-list"></div>
+        <div class="row ml-2" id="reader-status"></div>
         <div class="row m-1">
             <button id="collect-button" class="btn btn-primary btn-transmit m-1 d-none"><?php echo xlt("Collect Payment")?></button>
             <button id="capture-button" class="btn btn-primary btn-transmit m-1 d-none"><?php echo xlt("Post Payment")?></button>
